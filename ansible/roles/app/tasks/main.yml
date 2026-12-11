@@ -1,0 +1,84 @@
+- name: ensure application directory exists
+  file:
+    path: "{{ app_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: "0755"
+
+- name: ensure application directory ownership is correct
+  file:
+    path: "{{ app_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    recurse: yes
+
+- name: clone or update project repositoryy
+  git:
+    repo: "{{ repo_url }}"
+    dest: "{{ app_dir }}"
+    version: "{{ repo_version }}"
+    force: yes
+  become_user: "{{ app_user }}"
+
+- name: copy environment file
+  copy:
+    src: .env
+    dest: "{{ app_dir }}/.env"
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: "0600"
+  notify: restart application services
+
+- name: create python virtual environment
+  command: python3 -m venv {{ app_dir }}/venv
+  args:
+    creates: "{{ app_dir }}/venv/bin/activate"
+  become_user: "{{ app_user }}"
+
+- name: install dependencies in venv
+  pip:
+    requirements: "{{ app_dir }}/requirements.txt"
+    virtualenv: "{{ app_dir }}/venv"
+    virtualenv_command: python3 -m venv
+  become_user: "{{ app_user }}"
+
+- name: copy systemd units from project infra
+  copy:
+    src: "{{ app_dir }}/infra/systemd/{{ item.name }}.service"
+    dest: "/etc/systemd/system/{{ item.name }}.service"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ services }}"
+  notify: reload systemd
+
+
+- name: ensure application log directory exists
+  file:
+    path: "{{ app_log_dir }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: "0755"
+
+- name: deploy logrotate config for application
+  template:
+    src: uptime-app.logrotate.j2
+    dest: /etc/logrotate.d/uptime-monitor
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: flush handlers before starting services
+  meta: flush_handlers
+
+- name: enable and start application services
+  systemd:
+    name: "{{ item.name }}"
+    enabled: yes
+    state: started
+  when: item.run
+  loop: "{{ services }}"

@@ -1,0 +1,10 @@
+postgres_db_host: 192.168.56.3
+postgres_listen_addresses: "*"
+postgres_allowed_cidrs:
+  - 192.168.56.0/24
+  - 10.200.0.0/16
+
+redis_bind_address: 0.0.0.0
+redis_protected_mode: "no"
+redis_master_host: 192.168.56.3
+redis_master_announce_host: 192.168.56.3

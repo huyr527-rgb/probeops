@@ -1,0 +1,8 @@
+- hosts: servers
+  become: yes
+
+  tasks:
+    - name: run database migrations
+      systemd:
+        name: uptime-migrate
+        state: started

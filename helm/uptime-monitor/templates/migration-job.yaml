@@ -1,0 +1,54 @@
+{{- if .Values.migration.enabled }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "uptime-monitor.fullname" . }}-migrate-secret
+  labels:
+    {{- include "uptime-monitor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+type: Opaque
+stringData:
+  DATABASE_URL: {{ .Values.secret.databaseUrl | quote }}
+  REDIS_SENTINEL_HOSTS: {{ default "127.0.0.1:26379" .Values.secret.redisSentinelHosts | quote }}
+  REDIS_PASSWORD: {{ .Values.secret.redisPassword | quote }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "uptime-monitor.fullname" . }}-migrate
+  labels:
+    {{- include "uptime-monitor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migration.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.migration.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "uptime-monitor.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: OnFailure
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - secretRef:
+                name: {{ include "uptime-monitor.fullname" . }}-migrate-secret
+{{- end }}

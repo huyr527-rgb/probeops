@@ -1,0 +1,12 @@
+- hosts: servers
+  become: yes
+
+  roles:
+    - app
+    - prometheus
+    - node_exporter
+    - grafana
+    - postgres_exporter
+    - elasticsearch_cluster
+    - logstash
+    - filebeat

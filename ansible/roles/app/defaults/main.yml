@@ -1,0 +1,19 @@
+repo_url: "https://github.com/huyr527-rgb/probeops.git"
+repo_version: "main"
+
+app_dir: "/opt/uptime-monitor"
+app_log_dir: /var/log/uptime
+
+app_user: "probeops"
+app_group: "probeops"
+
+services:
+  - name: uptime-api
+    run: true
+
+  - name: uptime-worker
+    run: true
+
+  - name: uptime-migrate
+    run: false
+

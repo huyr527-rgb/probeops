@@ -1,0 +1,10 @@
+- name: reload systemd
+  systemd:
+    daemon_reload: yes
+
+- name: restart application services
+  systemd:
+    name: "{{ item.name }}"
+    state: restarted
+  when: item.run
+  loop: "{{ services }}"
