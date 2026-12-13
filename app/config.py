@@ -1,11 +1,14 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
-    # API
+    # API & Security
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    api_key: str | None = None
+    allow_private_targets: bool = False
 
     # Postgres
     database_url: str
@@ -23,5 +26,6 @@ class Settings(BaseSettings):
     # Worker
     worker_tick_sec: int = 1  # scheduler tick interval (not per-target check interval)
     default_slow_threshold_ms: int = 800
+
 
 settings = Settings()

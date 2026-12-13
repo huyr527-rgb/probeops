@@ -17,11 +17,13 @@ config:
   ttlFailcountSec: "300"
   workerTickSec: "1"
   defaultSlowThresholdMs: "800"
+  allowPrivateTargets: "false"
 
 secret:
   databaseUrl: ""
   redisSentinelHosts: ""
   redisPassword: ""
+  apiKey: ""
 
 api:
   replicas: 1

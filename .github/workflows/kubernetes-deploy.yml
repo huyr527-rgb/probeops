@@ -85,6 +85,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           REDIS_SENTINEL_HOSTS: ${{ secrets.REDIS_SENTINEL_HOSTS }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          API_KEY: ${{ secrets.API_KEY }}
         run: |
           helm upgrade --install uptime-monitor "${HELM_CHART_PATH}" \
             --namespace "${DEPLOY_ENV}" \
@@ -95,6 +96,7 @@ jobs:
             --set-string secret.databaseUrl="${DATABASE_URL}" \
             --set-string secret.redisSentinelHosts="${REDIS_SENTINEL_HOSTS}" \
             --set-string secret.redisPassword="${REDIS_PASSWORD}" \
+            --set-string secret.apiKey="${API_KEY}" \
             --wait \
             --timeout 5m
       - name: Verify rollouts

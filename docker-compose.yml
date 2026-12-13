@@ -85,6 +85,8 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-uptime}:${POSTGRES_PASSWORD:-uptime}@postgres:5432/${POSTGRES_DB:-uptime}
       REDIS_SENTINEL_HOSTS: redis-sentinel:26379
       REDIS_MASTER_NAME: mymaster
+      API_KEY: ${API_KEY:-probeops-dev-key}
+      ALLOW_PRIVATE_TARGETS: ${ALLOW_PRIVATE_TARGETS:-false}
     ports:
       - "${API_HOST_PORT:-18000}:8000"
     depends_on:
@@ -101,6 +103,7 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-uptime}:${POSTGRES_PASSWORD:-uptime}@postgres:5432/${POSTGRES_DB:-uptime}
       REDIS_SENTINEL_HOSTS: redis-sentinel:26379
       REDIS_MASTER_NAME: mymaster
+      ALLOW_PRIVATE_TARGETS: ${ALLOW_PRIVATE_TARGETS:-false}
     ports:
       - "${WORKER_HOST_PORT:-19101}:9101"
     depends_on:

@@ -7,6 +7,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
+from .config import settings
 from .db import get_db
 from .metrics import (
     HTTP_REQUEST_DURATION_SECONDS,
@@ -21,6 +22,7 @@ from .metrics import (
 from .models import Check, Target
 from .redis_cache import cache_evict_target, cache_get_last, get_redis_master
 from .schemas import LastStatus, TargetCreate, TargetOut, TargetUpdate
+from .security import UnsafeTargetUrlError, require_api_key, validate_target_url
 
 app = FastAPI(title="Uptime Monitor")
 logger = logging.getLogger(__name__)
@@ -122,11 +124,24 @@ def health():
     return {"ok": True}
 
 
-@app.post("/targets", response_model=TargetOut)
+def _validate_url_or_400(url: str) -> None:
+    try:
+        validate_target_url(
+            url,
+            allow_private=settings.allow_private_targets,
+            resolve_dns=True,
+        )
+    except UnsafeTargetUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/targets", response_model=TargetOut, dependencies=[Depends(require_api_key)])
 def create_target(data: TargetCreate, db: Session = Depends(get_db)):
+    url_str = str(data.url)
+    _validate_url_or_400(url_str)
     t = Target(
         name=data.name,
-        url=str(data.url),
+        url=url_str,
         interval_sec=data.interval_sec,
         timeout_ms=data.timeout_ms,
         enabled=data.enabled,
@@ -138,20 +153,24 @@ def create_target(data: TargetCreate, db: Session = Depends(get_db)):
     return t
 
 
-@app.get("/targets", response_model=list[TargetOut])
+@app.get("/targets", response_model=list[TargetOut], dependencies=[Depends(require_api_key)])
 def list_targets(db: Session = Depends(get_db)):
     refresh_target_metrics(db)
     return db.execute(select(Target).order_by(Target.id)).scalars().all()
 
 
-@app.patch("/targets/{target_id}", response_model=TargetOut)
+@app.patch("/targets/{target_id}", response_model=TargetOut, dependencies=[Depends(require_api_key)])
 def update_target(target_id: int, data: TargetUpdate, db: Session = Depends(get_db)):
     t = db.get(Target, target_id)
     if not t:
         raise HTTPException(status_code=404, detail="target not found")
 
+    updates = data.model_dump(exclude_unset=True)
+    if "url" in updates and updates["url"] is not None:
+        _validate_url_or_400(str(updates["url"]))
+
     should_evict = False
-    for k, v in data.model_dump(exclude_unset=True).items():
+    for k, v in updates.items():
         new_val = str(v) if k == "url" and v is not None else v
         if k in ("url", "enabled") and getattr(t, k) != new_val:
             should_evict = True
@@ -165,7 +184,7 @@ def update_target(target_id: int, data: TargetUpdate, db: Session = Depends(get_
     return t
 
 
-@app.delete("/targets/{target_id}")
+@app.delete("/targets/{target_id}", dependencies=[Depends(require_api_key)])
 def delete_target(target_id: int, db: Session = Depends(get_db)):
     t = db.get(Target, target_id)
     if not t:
