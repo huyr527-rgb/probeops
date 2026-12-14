@@ -59,11 +59,11 @@ def safe_get_redis_master():
         return None
 
 
-def load_cached_last_status(r, target_id: int):
+def load_cached_last_status(r, target_id: int, expected_version: int):
     if r is None:
         return None
     try:
-        return cache_get_last(r, target_id)
+        cached = cache_get_last(r, target_id)
     except Exception:
         logger.warning(
             "cache lookup failed for target_id=%s; falling back to database",
@@ -71,6 +71,23 @@ def load_cached_last_status(r, target_id: int):
             exc_info=True,
         )
         return None
+
+    if not cached:
+        return None
+    if cached.get("config_version", 1) != expected_version:
+        return None
+    return cached
+
+
+def _cached_to_last_status(cached: dict) -> LastStatus:
+    return LastStatus(
+        target_id=cached["target_id"],
+        ts=cached["ts"],
+        ok=cached["ok"],
+        status_code=cached.get("status_code"),
+        latency_ms=cached.get("latency_ms"),
+        error=cached.get("error"),
+    )
 
 
 def safe_evict_target_cache(target_id: int) -> None:
@@ -145,6 +162,7 @@ def create_target(data: TargetCreate, db: Session = Depends(get_db)):
         interval_sec=data.interval_sec,
         timeout_ms=data.timeout_ms,
         enabled=data.enabled,
+        config_version=1,
     )
     db.add(t)
     db.commit()
@@ -170,11 +188,18 @@ def update_target(target_id: int, data: TargetUpdate, db: Session = Depends(get_
         _validate_url_or_400(str(updates["url"]))
 
     should_evict = False
+    url_changed = False
     for k, v in updates.items():
         new_val = str(v) if k == "url" and v is not None else v
-        if k in ("url", "enabled") and getattr(t, k) != new_val:
+        if k == "url" and t.url != new_val:
+            url_changed = True
+            should_evict = True
+        elif k == "enabled" and t.enabled != new_val:
             should_evict = True
         setattr(t, k, new_val)
+
+    if url_changed:
+        t.config_version = (t.config_version or 1) + 1
 
     db.commit()
     db.refresh(t)
@@ -201,23 +226,35 @@ def delete_target(target_id: int, db: Session = Depends(get_db)):
 def status_all(db: Session = Depends(get_db)):
     r = safe_get_redis_master()
     targets = db.execute(
-        select(Target.id).where(Target.enabled.is_(True))
-    ).scalars().all()
+        select(Target.id, Target.config_version)
+        .where(Target.enabled.is_(True))
+        .order_by(Target.id)
+    ).all()
 
     out: list[LastStatus] = []
-    for tid in targets:
-        cached = load_cached_last_status(r, tid)
+    for tid, cfg_ver in targets:
+        cached = load_cached_last_status(r, tid, cfg_ver)
         if cached:
             UPTIME_CACHE_HITS_TOTAL.inc()
-            out.append(LastStatus(**cached))
+            out.append(_cached_to_last_status(cached))
             continue
 
         UPTIME_CACHE_MISSES_TOTAL.inc()
         UPTIME_STATUS_FALLBACK_DB_TOTAL.inc()
 
-        row = db.execute(
-            select(Check).where(Check.target_id == tid).order_by(desc(Check.ts)).limit(1)
-        ).scalars().first()
+        row = (
+            db.execute(
+                select(Check)
+                .where(
+                    Check.target_id == tid,
+                    Check.config_version == cfg_ver,
+                )
+                .order_by(desc(Check.ts))
+                .limit(1)
+            )
+            .scalars()
+            .first()
+        )
 
         if row:
             out.append(
@@ -236,19 +273,33 @@ def status_all(db: Session = Depends(get_db)):
 
 @app.get("/status/{target_id}", response_model=LastStatus)
 def status_one(target_id: int, db: Session = Depends(get_db)):
+    target = db.get(Target, target_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="target not found")
+
     r = safe_get_redis_master()
-    cached = load_cached_last_status(r, target_id)
+    cached = load_cached_last_status(r, target_id, target.config_version)
 
     if cached:
         UPTIME_CACHE_HITS_TOTAL.inc()
-        return LastStatus(**cached)
+        return _cached_to_last_status(cached)
 
     UPTIME_CACHE_MISSES_TOTAL.inc()
     UPTIME_STATUS_FALLBACK_DB_TOTAL.inc()
 
-    row = db.execute(
-        select(Check).where(Check.target_id == target_id).order_by(desc(Check.ts)).limit(1)
-    ).scalars().first()
+    row = (
+        db.execute(
+            select(Check)
+            .where(
+                Check.target_id == target_id,
+                Check.config_version == target.config_version,
+            )
+            .order_by(desc(Check.ts))
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
 
     if not row:
         raise HTTPException(status_code=404, detail="no checks yet")

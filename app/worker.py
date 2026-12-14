@@ -35,6 +35,7 @@ from .redis_cache import (
 class DueTarget:
     id: int
     url: str
+    config_version: int
     interval_sec: int
     timeout_ms: int
 
@@ -44,13 +45,17 @@ def utcnow() -> datetime:
 
 
 def load_due_targets(now: datetime | None = None) -> list[DueTarget]:
-    """Return enabled targets whose interval_sec has elapsed since their latest check."""
+    """Return enabled targets whose interval_sec has elapsed under their current config_version."""
     current = now or utcnow()
     db = SessionLocal()
     try:
         rows = db.execute(
             select(Target, func.max(Check.ts))
-            .outerjoin(Check, Check.target_id == Target.id)
+            .outerjoin(
+                Check,
+                (Check.target_id == Target.id)
+                & (Check.config_version == Target.config_version),
+            )
             .where(Target.enabled.is_(True))
             .group_by(Target.id)
             .order_by(Target.id)
@@ -71,6 +76,7 @@ def load_due_targets(now: datetime | None = None) -> list[DueTarget]:
                 DueTarget(
                     id=target.id,
                     url=target.url,
+                    config_version=target.config_version,
                     interval_sec=target.interval_sec,
                     timeout_ms=target.timeout_ms,
                 )
@@ -85,17 +91,23 @@ def load_due_targets(now: datetime | None = None) -> list[DueTarget]:
         db.close()
 
 
-def persist_check_result(target_id: int, result: dict) -> None:
-    """Save a single probe result in its own isolated short-lived DB Session, then update Redis."""
+def persist_check_result(due_target: DueTarget, result: dict) -> None:
+    """
+    Save a probe result tagged with due_target.config_version, and update Redis
+    only if the target is still enabled and its configuration version has not changed.
+    """
     db = SessionLocal()
     try:
-        t = db.get(Target, target_id)
+        t = db.get(Target, due_target.id)
         if t is None:
             return
-        still_enabled = t.enabled
+        is_current_active_config = (
+            t.enabled and t.config_version == due_target.config_version
+        )
 
         c = Check(
-            target_id=target_id,
+            target_id=due_target.id,
+            config_version=due_target.config_version,
             ok=result["ok"],
             status_code=result["status_code"],
             latency_ms=result["latency_ms"],
@@ -112,11 +124,12 @@ def persist_check_result(target_id: int, result: dict) -> None:
     finally:
         db.close()
 
-    if not still_enabled:
+    if not is_current_active_config:
         return
 
     payload = {
-        "target_id": target_id,
+        "target_id": due_target.id,
+        "config_version": due_target.config_version,
         "ts": check_ts.isoformat(),
         "ok": result["ok"],
         "status_code": result["status_code"],
@@ -126,14 +139,14 @@ def persist_check_result(target_id: int, result: dict) -> None:
 
     try:
         r = get_redis_master()
-        cache_set_last(r, target_id, payload)
+        cache_set_last(r, due_target.id, payload)
         UPTIME_CACHE_UPDATES_TOTAL.inc()
 
         if result["ok"]:
-            failcount_reset(r, target_id)
+            failcount_reset(r, due_target.id)
             UPTIME_FAILCOUNT_RESETS_TOTAL.inc()
         else:
-            failcount_inc(r, target_id)
+            failcount_inc(r, due_target.id)
             UPTIME_FAILCOUNT_INCREMENTS_TOTAL.inc()
     except Exception:
         UPTIME_WORKER_REDIS_ERRORS_TOTAL.inc()
@@ -149,7 +162,7 @@ async def run_once(
 
     sem = asyncio.Semaphore(20)
     owns_client = client is None
-    active_client = client or httpx.AsyncClient(follow_redirects=True)
+    active_client = client or httpx.AsyncClient()
 
     async def check_target(t: DueTarget) -> None:
         async with sem:
@@ -165,7 +178,7 @@ async def run_once(
         else:
             UPTIME_CHECKS_TOTAL.labels(result="failure").inc()
 
-        await asyncio.to_thread(persist_check_result, t.id, result)
+        await asyncio.to_thread(persist_check_result, t, result)
 
     async def delayed_check_target(t: DueTarget, delay: float) -> None:
         if delay > 0:
@@ -183,7 +196,7 @@ async def run_once(
 
 
 async def loop() -> None:
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx.AsyncClient() as client:
         while True:
             started = time.perf_counter()
             await run_once(client=client)
