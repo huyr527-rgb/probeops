@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     # Worker
     worker_tick_sec: int = 1  # scheduler tick interval (not per-target check interval)
+    worker_max_concurrency: int = 20
     default_slow_threshold_ms: int = 800
 
 

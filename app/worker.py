@@ -152,44 +152,83 @@ def persist_check_result(due_target: DueTarget, result: dict) -> None:
         UPTIME_WORKER_REDIS_ERRORS_TOTAL.inc()
 
 
+async def _execute_target_check(
+    t: DueTarget,
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+) -> None:
+    async with sem:
+        try:
+            result = await probe(t.url, t.timeout_ms, client=client)
+        except Exception:
+            UPTIME_CHECKS_TOTAL.labels(result="failure").inc()
+            return
+
+    UPTIME_CHECK_DURATION_SECONDS.observe((result["latency_ms"] or 0) / 1000.0)
+    if result["ok"]:
+        UPTIME_CHECKS_TOTAL.labels(result="success").inc()
+    else:
+        UPTIME_CHECKS_TOTAL.labels(result="failure").inc()
+
+    await asyncio.to_thread(persist_check_result, t, result)
+
+
+class ProbeScheduler:
+    """
+    Non-blocking scheduler that dispatches due targets independently as background tasks
+    with bounded concurrency and per-target in-flight deduplication.
+    """
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        max_concurrency: int | None = None,
+    ) -> None:
+        self._client = client
+        concurrency = max_concurrency or settings.worker_max_concurrency
+        self._sem = asyncio.Semaphore(max(1, concurrency))
+        self._in_flight: set[int] = set()
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def in_flight_count(self) -> int:
+        return len(self._in_flight)
+
+    async def tick(self, now: datetime | None = None) -> int:
+        due_targets = await asyncio.to_thread(load_due_targets, now)
+        scheduled = 0
+        for target in due_targets:
+            if target.id in self._in_flight:
+                continue
+            self._in_flight.add(target.id)
+            task = asyncio.create_task(self._run_target(target))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            scheduled += 1
+        return scheduled
+
+    async def _run_target(self, target: DueTarget) -> None:
+        try:
+            await _execute_target_check(target, self._client, self._sem)
+        finally:
+            self._in_flight.discard(target.id)
+
+    async def drain(self) -> None:
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+
 async def run_once(
     client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
 ) -> int:
-    due_targets = await asyncio.to_thread(load_due_targets, now)
-    if not due_targets:
-        return 0
-
-    sem = asyncio.Semaphore(20)
     owns_client = client is None
     active_client = client or httpx.AsyncClient()
-
-    async def check_target(t: DueTarget) -> None:
-        async with sem:
-            try:
-                result = await probe(t.url, t.timeout_ms, client=active_client)
-            except Exception:
-                UPTIME_CHECKS_TOTAL.labels(result="failure").inc()
-                return
-
-        UPTIME_CHECK_DURATION_SECONDS.observe((result["latency_ms"] or 0) / 1000.0)
-        if result["ok"]:
-            UPTIME_CHECKS_TOTAL.labels(result="success").inc()
-        else:
-            UPTIME_CHECKS_TOTAL.labels(result="failure").inc()
-
-        await asyncio.to_thread(persist_check_result, t, result)
-
-    async def delayed_check_target(t: DueTarget, delay: float) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
-        await check_target(t)
-
+    scheduler = ProbeScheduler(client=active_client)
     try:
-        await asyncio.gather(
-            *[delayed_check_target(t, i * 0.1) for i, t in enumerate(due_targets)]
-        )
-        return len(due_targets)
+        scheduled = await scheduler.tick(now=now)
+        await scheduler.drain()
+        return scheduled
     finally:
         if owns_client:
             await active_client.aclose()
@@ -197,13 +236,16 @@ async def run_once(
 
 async def loop() -> None:
     async with httpx.AsyncClient() as client:
-        while True:
-            started = time.perf_counter()
-            await run_once(client=client)
-            UPTIME_WORKER_CYCLE_DURATION_SECONDS.observe(
-                time.perf_counter() - started
-            )
-            await asyncio.sleep(settings.worker_tick_sec)
+        scheduler = ProbeScheduler(client=client)
+        try:
+            while True:
+                started = time.perf_counter()
+                await scheduler.tick()
+                elapsed = time.perf_counter() - started
+                UPTIME_WORKER_CYCLE_DURATION_SECONDS.observe(elapsed)
+                await asyncio.sleep(max(0.0, settings.worker_tick_sec - elapsed))
+        finally:
+            await scheduler.drain()
 
 
 def main() -> None:
