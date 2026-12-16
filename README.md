@@ -33,6 +33,12 @@ ProbeOps is an end-to-end HTTP availability probing and operations platform. It 
 - ELK-based log shipping, indexing, and retention
 - health probes, metrics endpoints, and operational readiness thinking
 
+## Probe Semantics & Security
+
+- **Availability criteria**: Only final HTTP `2xx` responses (`200 <= status_code < 300`) are marked healthy (`ok = true`). Redirects (`3xx`) are followed up to 5 hops with per-hop destination verification; client errors (`4xx`, such as `401`, `403`, `404`) and server errors (`5xx`) are marked unavailable (`ok = false`) with `error = "HTTP <code>"`.
+- **Target management authentication**: `GET /targets`, `POST /targets`, `PATCH /targets/{id}`, and `DELETE /targets/{id}` require an API key (`X-API-Key: <key>` or `Authorization: Bearer <key>`) and fail closed (`503`) if `API_KEY` is not configured. Read-only operational endpoints (`/status*`, `/history*`, `/health`, `/metrics`) remain open for dashboards and scrapers.
+- **SSRF protection**: Private, loopback, link-local, cloud metadata (`169.254.169.254`, `100.100.100.200`), and cluster-internal destinations are blocked on target creation, updates, and redirect hops unless `ALLOW_PRIVATE_TARGETS=true` is explicitly enabled.
+
 ## Kubernetes and Helm
 
 The Helm chart lives in [`helm/uptime-monitor`](./helm/uptime-monitor) and supports environment-specific values files:
@@ -41,25 +47,22 @@ The Helm chart lives in [`helm/uptime-monitor`](./helm/uptime-monitor) and suppo
 - [`values-qa.yaml`](./helm/uptime-monitor/values-qa.yaml)
 - [`values-prod.yaml`](./helm/uptime-monitor/values-prod.yaml)
 
-Deployment is automated through [`.github/workflows/kubernetes-deploy.yml`](./.github/workflows/kubernetes-deploy.yml):
+Manual cluster deployment is provided in [`.github/workflows/kubernetes-deploy.yml`](./.github/workflows/kubernetes-deploy.yml) via `workflow_dispatch` on a `self-hosted` runner with cluster access:
 
-- builds a Docker image
-- pushes it to GHCR
-- installs `kubectl` and `Helm`
-- lints the chart
-- injects runtime secrets from GitHub Secrets
-- runs a Helm upgrade/install
-- verifies API and worker rollouts
+- selects target namespace (`dev`, `qa`, or `prod`)
+- builds the Docker image from the exact commit SHA and pushes it to GHCR
+- configures `kubectl` and `Helm` using `KUBECONFIG_B64`
+- lints the chart against the selected environment values
+- injects runtime secrets (`DATABASE_URL`, `REDIS_SENTINEL_HOSTS`, `REDIS_PASSWORD`, `API_KEY`) from GitHub Secrets
+- runs `helm upgrade --install --wait` (including the pre-install/pre-upgrade Alembic migration Job)
+- verifies API and worker rollouts before exiting
 
 ## CI/CD
 
-The pipeline is intentionally portfolio-friendly and production-shaped:
+Continuous integration and cluster deployment are intentionally separated:
 
-- `main` branch triggers the Kubernetes deployment workflow
-- GitHub Actions builds the image from the exact commit SHA
-- GHCR stores the image artifact
-- Helm deploys into the selected namespace
-- rollout checks confirm the workload is healthy before the job exits
+- **Automated CI on GitHub-hosted runners** ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)): triggers automatically on pushes to `main` and `fix/**`, pull requests to `main`, and manual runs — executing Ruff checks, `pytest` unit tests, Helm lint + template rendering for `dev`/`qa`/`prod`, `kubeconform` strict manifest schema validation, and Docker image build verification.
+- **Controlled manual CD on self-hosted runners** ([`.github/workflows/kubernetes-deploy.yml`](./.github/workflows/kubernetes-deploy.yml), [`.github/workflows/ansible-deploy.yml`](./.github/workflows/ansible-deploy.yml)): triggered explicitly via `workflow_dispatch` when a target Kubernetes cluster or Ansible inventory and runtime GitHub Secrets are provisioned.
 
 ## Ansible
 
@@ -102,10 +105,10 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
-Then open:
+Then open (default Docker Compose host port is `18000`; local `uvicorn` uses `8000`):
 
-- API docs: `http://127.0.0.1:8000/docs`
-- metrics: `http://127.0.0.1:8000/metrics`
+- API docs: `http://127.0.0.1:18000/docs` (or `http://127.0.0.1:8000/docs` for local `uvicorn`)
+- metrics: `http://127.0.0.1:18000/metrics` (worker metrics on `http://127.0.0.1:19101/metrics`)
 - example API flows: [`docs/api-examples.md`](./docs/api-examples.md)
 
 ## Repository Layout

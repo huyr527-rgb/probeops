@@ -70,13 +70,14 @@ async def probe(
 
         assert resp is not None
         latency_ms = int((time.perf_counter() - start) * 1000)
-        ok = 200 <= resp.status_code < 500
+        ok = 200 <= resp.status_code < 300
+        error = None if ok else f"HTTP {resp.status_code}"
 
         return {
             "ok": ok,
             "status_code": resp.status_code,
             "latency_ms": latency_ms,
-            "error": None,
+            "error": error,
         }
 
     except Exception as e:
